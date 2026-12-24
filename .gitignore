@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+data/raw/
+data/processed/
+backend/rag_chat.py
+backend/rag_v1.py
+backend/rag_v2.py
+.env.*

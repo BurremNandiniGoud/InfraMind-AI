@@ -1,73 +1,252 @@
-InfraMind AI
-A local Kubernetes troubleshooting assistant that shows the documentation behind each answer.
+# InfraMind AI
 
-InfraMind uses hybrid retrieval-augmented generation (RAG) to answer questions from Kubernetes guides. Ask in plain English, add an error message if needed, and check the numbered citations against the source sections.
+**Ask about a Kubernetes error. Follow the answer back to the docs.**
 
-In development · The Python CLI reads local Markdown files and runs both models through Ollama. It has no access to your live cluster.
-An example investigation
-Why can't Kubernetes pull the container image for my pod?
+[Try a case](#try-a-case) · [Explore the pipeline](#explore-the-pipeline) · [Run locally](#run-locally) · [Update the index](#update-the-index) · [Test the answers](#test-the-answers)
 
-A wrong image name and a private registry can both cause a pull failure. Add Failed to pull image: unauthorized: authentication required. as a follow-up to focus the search on registry access.
+InfraMind is a Python command-line assistant for Kubernetes troubleshooting. It uses **hybrid retrieval-augmented generation (RAG)** to combine keyword matches with passages that match the meaning of your question. Qwen runs locally through Ollama and cites the evidence behind each answer.
 
-Here are three BM25 keyword searches from a run over 8 guides and 477 passages. You can reproduce them without installing a model.
-Search input	First BM25 match	Why it helps
-The question above	debug-pods.md · My pod stays waiting	Lists checks for the image name and registry.
-ImagePullBackOff	images.md · ImagePullBackOff	Explains why Kubernetes waits between retries.
-imagePullSecrets	images.md · Referring to imagePullSecrets on a Pod	Shows where the Pod references registry credentials.
-The full assistant also searches by meaning. Results and passage counts may change when the Kubernetes guides change.
-Quick start
-1. Set up Python
-Start with Git and Python 3.10 or newer. If your system uses python3, use it to create the environment.
+| Kubernetes guides | Indexed passages | MiniLM dimensions | Evaluation cases |
+| :---: | :---: | :---: | :---: |
+| **8** | **477** | **384** | **5** |
+
+The passage count comes from one run on the [Kubernetes documentation](https://github.com/kubernetes/website/tree/main/content/en/docs). It can change when the guides change. InfraMind reads local files and has no access to a live cluster.
+
+## Try a case
+
+> **Your Pod is failing. What do you see in the event or status?**
+
+Open a case to reveal the search results. These examples use recorded BM25 matches from the 477-passage index. To ask your own questions, [run the assistant locally](#run-locally).
+
+<details>
+<summary><strong>01 · ImagePullBackOff</strong> — The container image will not download</summary>
+
+**Start with a question**
+
+> Why can't Kubernetes pull the container image for my pod?
+
+| Rank | Source section | BM25 score |
+| ---: | --- | ---: |
+| 1 | [Debug Pods](https://kubernetes.io/docs/tasks/debug/debug-application/debug-pods/) · My pod stays waiting | 12.3691 |
+| 2 | [Images](https://kubernetes.io/docs/concepts/containers/images/) · ImagePullBackOff | 10.3728 |
+
+The first section suggests checking the image name and whether the image was pushed. The second explains the growing delay between retries.
+
+<details>
+<summary><strong>Reveal the next event</strong> — What changes if the registry says “unauthorized”?</summary>
+
+```text
+Failed to pull image: unauthorized: authentication required.
+```
+
+This detail makes registry access worth investigating. A keyword search for `imagePullSecrets` brings up **Referring to imagePullSecrets on a Pod**. That section shows where a Pod references credentials for a private registry.
+
+**Replay the follow-up** after [setup](#run-locally). This command supplies both the question and the new detail.
+
+```sh
+python backend/rag.py --show-context --detail "Failed to pull image: unauthorized: authentication required." "Why can't Kubernetes pull the container image for my pod?"
+```
+
+</details>
+
+</details>
+
+<details>
+<summary><strong>02 · OOMKilled</strong> — The container stopped after using memory</summary>
+
+**Best keyword match** · [Assign Memory Resources](https://kubernetes.io/docs/tasks/configure-pod-container/assign-memory-resource/) → Exceed a Container's memory limit
+
+The guide shows how a termination record can reveal an out-of-memory event. Compare the container's memory usage with its configured limit. The event alone cannot establish whether the application has a memory leak.
+
+```sh
+python backend/rag.py --show-context --detail "OOMKilled" "Why is my Pod failing?"
+```
+
+</details>
+
+<details>
+<summary><strong>03 · CrashLoopBackOff</strong> — The container keeps restarting</summary>
+
+**Best keyword match** · [Pod Lifecycle](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/) → Configurable container restart delay
+
+The highest-ranked passage shows restart timing settings. A lower-ranked passage explains the status itself. This is a useful retrieval test because a passage can contain the exact error name and still miss the user's question.
+
+```sh
+python backend/hybrid_search.py "CrashLoopBackOff"
+```
+
+Compare the keyword, semantic, and combined rankings. Which passage would you use to explain the symptom?
+
+</details>
+
+<details>
+<summary><strong>04 · UnknownProblemXYZ999</strong> — Can the assistant admit it lacks evidence?</summary>
+
+This invented error returned **zero keyword matches**. Semantic search can still surface passages about failing Pods. The evaluation expects the assistant to withhold a diagnosis when the new detail has no support.
+
+```sh
+python backend/rag.py --show-context --detail "UnknownProblemXYZ999" "Why is my Pod failing?"
+```
+
+[Inspect the test case](backend/evaluate_rag.py) · [Run the checks](#test-the-answers)
+
+</details>
+
+## Explore the pipeline
+
+```mermaid
+flowchart TD
+    Q["Question and optional detail"] --> E["Original query plus optional expansions"]
+    E --> B["BM25 keyword search"]
+    E --> S["MiniLM semantic search"]
+    B --> R["Reciprocal rank fusion"]
+    S --> R
+    R --> C{"Supporting evidence?"}
+    C -->|Yes| A["Qwen answer with citations"]
+    C -->|No| U["Report insufficient evidence"]
+```
+
+<details>
+<summary><strong>How do the two search methods complement each other?</strong></summary>
+
+[BM25](backend/bm25_search.py) ranks exact terms such as `OOMKilled`. [Semantic search](backend/semantic_search.py) compares the question and passage embeddings using cosine similarity. This helps when someone writes “my container ran out of memory” without the exact status.
+
+Qwen can suggest up to two additional search phrases. The original wording stays in the search, and the expansions share a combined weight equal to one original query.
+
+</details>
+
+<details>
+<summary><strong>Why can a passage ranked second twice beat a first-place result?</strong></summary>
+
+[Reciprocal rank fusion](backend/hybrid_search.py) scores a passage by its position in each list. For a single query, each appearance contributes `1 / (60 + rank)`.
+
+| Illustrative passage | Keyword rank | Semantic rank | Combined score |
+| --- | ---: | ---: | ---: |
+| A | 1 | Outside the results | 0.0164 |
+| B | 2 | 2 | **0.0323** |
+
+Passage B appears near the top of both lists, so it receives two contributions. The full [RAG pipeline](backend/rag.py) also retains selected matches for the original wording and distinctive follow-up clues.
+
+</details>
+
+<details>
+<summary><strong>Where does a citation come from?</strong></summary>
+
+The [chunker](backend/chunking.py) keeps the filename, heading, and ID with each passage. The assistant selects evidence lines and assigns numbers. Each answer point must reference a valid number. Use `--show-context` to compare the generated text with the source. A valid citation ID alone cannot guarantee the interpretation is correct.
+
+</details>
+
+[Back to the cases](#try-a-case) · [Browse the Python source](backend/)
+
+## Run locally
+
+**Fastest demo** · With Git and Python 3.10 or newer, clone the project and run the offline demo. It uses temporary files to show how search results change when a document is added, edited, and removed. No model download is needed for this demo.
+
+```sh
 git clone https://github.com/BurremNandiniGoud/InfraMind-AI.git
 cd InfraMind-AI
+python backend/check_updates.py --demo
+```
+
+If your system uses `python3`, substitute it for `python` until you activate the environment. Run the remaining commands from the repository root.
+
+<details>
+<summary><strong>Step 1 · Set up Python on Windows</strong></summary>
+
+In PowerShell, run the following commands.
+
+```powershell
 python -m venv .venv
-Activate the environment, then install the Python dependency.
-- Windows PowerShell — .\.venv\Scripts\Activate.ps1
-- macOS or Linux — source .venv/bin/activate
+.\.venv\Scripts\Activate.ps1
 python -m pip install requests
+```
+
+</details>
+
+<details>
+<summary><strong>Step 1 · Set up Python on macOS or Linux</strong></summary>
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install requests
+```
+
+</details>
+
+<details>
+<summary><strong>Step 2 · Download the guides and reproduce the keyword search</strong></summary>
+
+```sh
 python backend/download_docs.py
 python backend/chunking.py
 python backend/bm25_search.py "Why can't Kubernetes pull the container image for my pod?"
-The downloader saves eight Markdown guides in data/raw/. The chunker preserves section headings and writes passages to data/processed/chunks.json. Try replacing the question with ImagePullBackOff or imagePullSecrets to compare the top matches.
-2. Enable hybrid search and cited answers
-Install Ollama and start it locally. The Python scripts expect it at http://127.0.0.1:11434.
+```
+
+The [downloader](backend/download_docs.py) saves eight guides to `data/raw/`. The chunker writes `data/processed/chunks.json`. Look for **My pod stays waiting** in the results. Try a second search using only `ImagePullBackOff` and compare the first match.
+
+</details>
+
+<details>
+<summary><strong>Step 3 · Enable hybrid search and ask a question</strong></summary>
+
+Install [Ollama](https://ollama.com/download) and start it locally. The scripts expect the service at `http://127.0.0.1:11434`.
+
+```sh
 ollama pull all-minilm
 ollama pull qwen2.5:1.5b
 python backend/update_index.py --apply
-python backend/rag.py --show-context "Why can't Kubernetes pull the container image for my pod?"
-At the optional detail prompt, paste the error from the example or press Enter to finish. Remove secrets from any error text you share. Use --once to skip the follow-up prompt.
-
-The first build saves vectors in data/processed/embeddings.json. After downloading the guides and models, you can search and generate answers offline.
-How a question becomes an answer
-```mermaid
-flowchart TD
-    Q["Question and optional detail"] --> E["Original query and optional Qwen expansions"]
-    E --> B["BM25 keyword search"]
-    E --> S["MiniLM semantic search"]
-    B --> F["Reciprocal rank fusion"]
-    S --> F
-    F --> R["Select evidence lines"]
-    R --> A["Qwen answer with source references"]
-    R --> U["Report insufficient evidence"]
+python backend/rag.py --show-context
 ```
-- Query expansion keeps the original question and can add up to two search phrases. The combined weight of those phrases equals the weight of the original query.
-- Hybrid retrieval uses BM25 for exact terms and cosine similarity over 384-dimensional MiniLM vectors for related wording. Reciprocal rank fusion combines the positions in each list, so the scores need no common scale.
-- Evidence selection narrows the results to a small set of numbered lines. The assistant checks citation IDs and can decline to answer if the documents do not support a response. Use --show-context to inspect the evidence.
-Update the documents
-Add, edit, or remove .md files directly in data/raw/. To refresh the upstream guides, rerun python backend/download_docs.py first. Keep personal notes in separately named files so a download cannot overwrite them.
-Command	Effect
-python backend/update_index.py	Preview changes and count reusable vectors without writing files.
-python backend/update_index.py --apply	Update both JSON files and embed only new or changed text.
-python backend/update_index.py --watch	Check local files every 10 seconds and apply changes until Ctrl+C.
-Run one updater at a time. The watcher monitors local files. It does not poll GitHub.
-Inspect and evaluate
-python backend/hybrid_search.py "ImagePullBackOff"
-python backend/rag.py --once --no-expand "Why can't Kubernetes pull the container image for my pod?"
+
+Type a question, then enter an optional error message or press Enter to finish. Remove secrets from error messages. Once the models and guides are downloaded, the assistant can run offline.
+
+| Option | What you see |
+| --- | --- |
+| `--show-context` | Search phrases and numbered evidence lines |
+| `--show-queries` | Search phrases without the full evidence |
+| `--no-expand` | Results without Qwen-generated search phrases |
+| `--once` | A single answer without a follow-up prompt |
+
+</details>
+
+## Update the index
+
+Place Markdown files directly in `data/raw/`. Give personal notes unique filenames. To refresh the upstream guides, rerun `python backend/download_docs.py` before indexing.
+
+| Action | Command |
+| --- | --- |
+| Preview changes and reusable vectors | `python backend/update_index.py` |
+| Apply changes once | `python backend/update_index.py --apply` |
+| Watch local files every 10 seconds | `python backend/update_index.py --watch` |
+| Test changes on a temporary copy | `python backend/update_index.py --demo` |
+
+The [indexer](backend/update_index.py) reuses matching vectors, embeds new text, and removes deleted passages. It updates `chunks.json` and `embeddings.json` in `data/processed/`. Run one updater at a time. Press Ctrl+C to stop the watcher.
+
+## Test the answers
+
+After setup, run the same five cases with and without query expansion.
+
+```sh
 python backend/evaluate_rag.py --debug
-Compare the keyword, semantic, and combined rankings with hybrid_search.py. Use --no-expand to see what changes without generated search phrases.
+python backend/evaluate_rag.py --no-expand
+```
 
-The [evaluation script](backend/evaluate_rag.py) checks image pulls, registry authentication, memory limits, repeated restarts, and an unknown error where the assistant should abstain. It flags missing terms, invalid citations, and possible truncation. Read the cited passages to judge factual accuracy.
+<details>
+<summary><strong>What do the five checks cover?</strong></summary>
 
-For an offline demonstration of how search results change when a file is added, edited, or removed, run python backend/check_updates.py --demo. It uses temporary files and leaves the project index untouched.
-Development status
-The [retrieval pipeline](backend/rag.py) and [incremental indexer](backend/update_index.py) are available in this repository. A separate local FastAPI prototype exposes GET /documents for indexed filenames and passage counts. The public main branch currently contains the CLI only.
+| Case | Expected behaviour |
+| --- | --- |
+| Initial image pull failure | Explain the status and identify a relevant check. |
+| Registry authentication | Connect the follow-up to registry access and `imagePullSecrets`. |
+| Memory limit | Link `OOMKilled` to memory usage. |
+| Repeated restarts | Identify the restart pattern behind `CrashLoopBackOff`. |
+| Unknown error | Withhold an unsupported answer. |
+
+The [evaluation script](backend/evaluate_rag.py) checks expected terms, citation references, and possible truncation. Read the answers alongside the cited passages to judge factual accuracy.
+
+</details>
+
+**Development status** · The public repository contains the CLI. A separate local FastAPI prototype exposes `GET /documents` to list indexed filenames and passage counts.
+
+[Back to top](#inframind-ai) · [Try another case](#try-a-case) · [Explore the pipeline](#explore-the-pipeline)
